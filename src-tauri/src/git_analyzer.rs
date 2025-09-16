@@ -70,7 +70,7 @@ impl GitAnalyzer {
         None
     }
 
-    pub fn analyze_commits(&self, since: Option<chrono::DateTime<chrono::Utc>>) -> Result<Vec<AnalyzedCommit>> {
+    pub fn analyze_commits(&self, since: Option<chrono::DateTime<chrono::Utc>>, skip_branch_info: bool) -> Result<Vec<AnalyzedCommit>> {
         let mut revwalk = self.repo.revwalk()?;
         // Push all local branches instead of just HEAD
         revwalk.push_glob("refs/heads/*")?;
@@ -114,11 +114,15 @@ impl GitAnalyzer {
             let timestamp = chrono::DateTime::from_timestamp(commit.time().seconds(), 0)
                 .unwrap_or_default();
 
-            // Get current branch name if possible
-            let branch = self.get_commit_branch(&commit)?;
+            // Get current branch name if possible (skip if requested for performance)
+            let branch = if skip_branch_info {
+                "".to_string()
+            } else {
+                self.get_commit_branch(&commit)?
+            };
 
             // Calculate diff stats and get file changes
-            let (additions, deletions, files_changed, file_changes) = self.get_detailed_commit_stats(&commit)?;
+            let (additions, deletions, files_changed, file_changes) = self.get_detailed_commit_stats(&commit, skip_branch_info)?;
 
             let commit_data = Commit {
                 id: oid.to_string(),
@@ -199,7 +203,7 @@ impl GitAnalyzer {
 
         // Calculate diff stats and get file changes
         let diff_start = std::time::Instant::now();
-        let (additions, deletions, files_changed, file_changes) = self.get_detailed_commit_stats(&commit)?;
+        let (additions, deletions, files_changed, file_changes) = self.get_detailed_commit_stats(&commit, false)?;
         println!("📊 计算diff统计耗时: {:?}, 文件数: {}", diff_start.elapsed(), file_changes.len());
 
         // Convert FileChange to models::FileChange
@@ -227,9 +231,12 @@ impl GitAnalyzer {
         })
     }
 
-    fn get_detailed_commit_stats(&self, commit: &git2::Commit) -> Result<(i32, i32, i32, Vec<FileChange>)> {
+    fn get_detailed_commit_stats(&self, commit: &git2::Commit, skip_branch_info: bool) -> Result<(i32, i32, i32, Vec<FileChange>)> {
         let start_time = std::time::Instant::now();
-        println!("📈 开始计算详细diff统计");
+        // 只在需要详细信息时才打印日志
+        if !skip_branch_info {
+            println!("📈 开始计算详细diff统计");
+        }
         
         let tree_start = std::time::Instant::now();
         let tree = commit.tree()?;
@@ -238,7 +245,9 @@ impl GitAnalyzer {
         } else {
             None
         };
-        println!("🌳 获取tree对象耗时: {:?}", tree_start.elapsed());
+        if !skip_branch_info {
+            println!("🌳 获取tree对象耗时: {:?}", tree_start.elapsed());
+        }
 
         let diff_create_start = std::time::Instant::now();
         let mut diff_opts = DiffOptions::new();
@@ -250,80 +259,87 @@ impl GitAnalyzer {
             Some(&tree),
             Some(&mut diff_opts),
         )?;
-        println!("🔄 创建diff对象耗时: {:?}", diff_create_start.elapsed());
+        if !skip_branch_info {
+            println!("🔄 创建diff对象耗时: {:?}", diff_create_start.elapsed());
+        }
 
         let stats_start = std::time::Instant::now();
         let stats = diff.stats()?;
-        println!("📊 获取基础统计耗时: {:?}", stats_start.elapsed());
+        if !skip_branch_info {
+            println!("📊 获取基础统计耗时: {:?}", stats_start.elapsed());
+        }
         
         // Collect file changes with diffs
         let mut file_changes: Vec<FileChange> = Vec::new();
         
-        let print_start = std::time::Instant::now();
-        println!("🖨️  开始生成diff内容");
-        
-        diff.print(DiffFormat::Patch, |delta, _hunk, line| {
-            let file_path = delta.new_file().path().or(delta.old_file().path())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
+        // 只在需要详细信息时才生成diff内容
+        if !skip_branch_info {
+            let print_start = std::time::Instant::now();
+            println!("🖨️  开始生成diff内容");
             
-            // Find or create file change entry
-            let file_change = file_changes.iter_mut().find(|fc| fc.path == file_path);
-            
-            if let Some(file_change) = file_change {
-                // Update existing file change
-                match line.origin_value() {
-                    DiffLineType::Addition => file_change.additions += 1,
-                    DiffLineType::Deletion => file_change.deletions += 1,
-                    _ => {}
+            diff.print(DiffFormat::Patch, |delta, _hunk, line| {
+                let file_path = delta.new_file().path().or(delta.old_file().path())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                
+                // Find or create file change entry
+                let file_change = file_changes.iter_mut().find(|fc| fc.path == file_path);
+                
+                if let Some(file_change) = file_change {
+                    // Update existing file change
+                    match line.origin_value() {
+                        DiffLineType::Addition => file_change.additions += 1,
+                        DiffLineType::Deletion => file_change.deletions += 1,
+                        _ => {}
+                    }
+                    
+                    // Append line to diff
+                    match line.origin_value() {
+                        DiffLineType::Addition => {
+                            file_change.diff.push_str(&format!("+{}", String::from_utf8_lossy(line.content())));
+                        },
+                        DiffLineType::Deletion => {
+                            file_change.diff.push_str(&format!("-{}", String::from_utf8_lossy(line.content())));
+                        },
+                        DiffLineType::Context => {
+                            file_change.diff.push_str(&format!(" {}", String::from_utf8_lossy(line.content())));
+                        },
+                        _ => {
+                            file_change.diff.push_str(&format!(" {}", String::from_utf8_lossy(line.content())));
+                        }
+                    }
+                } else {
+                    // Create new file change entry
+                    let mut diff_content = String::new();
+                    match line.origin_value() {
+                        DiffLineType::Addition => {
+                            diff_content.push_str(&format!("+{}", String::from_utf8_lossy(line.content())));
+                        },
+                        DiffLineType::Deletion => {
+                            diff_content.push_str(&format!("-{}", String::from_utf8_lossy(line.content())));
+                        },
+                        DiffLineType::Context => {
+                            diff_content.push_str(&format!(" {}", String::from_utf8_lossy(line.content())));
+                        },
+                        _ => {
+                            diff_content.push_str(&format!(" {}", String::from_utf8_lossy(line.content())));
+                        }
+                    }
+                    
+                    file_changes.push(FileChange {
+                        path: file_path,
+                        additions: if line.origin_value() == DiffLineType::Addition { 1 } else { 0 },
+                        deletions: if line.origin_value() == DiffLineType::Deletion { 1 } else { 0 },
+                        diff: diff_content,
+                    });
                 }
                 
-                // Append line to diff
-                match line.origin_value() {
-                    DiffLineType::Addition => {
-                        file_change.diff.push_str(&format!("+{}", String::from_utf8_lossy(line.content())));
-                    },
-                    DiffLineType::Deletion => {
-                        file_change.diff.push_str(&format!("-{}", String::from_utf8_lossy(line.content())));
-                    },
-                    DiffLineType::Context => {
-                        file_change.diff.push_str(&format!(" {}", String::from_utf8_lossy(line.content())));
-                    },
-                    _ => {
-                        file_change.diff.push_str(&format!(" {}", String::from_utf8_lossy(line.content())));
-                    }
-                }
-            } else {
-                // Create new file change entry
-                let mut diff_content = String::new();
-                match line.origin_value() {
-                    DiffLineType::Addition => {
-                        diff_content.push_str(&format!("+{}", String::from_utf8_lossy(line.content())));
-                    },
-                    DiffLineType::Deletion => {
-                        diff_content.push_str(&format!("-{}", String::from_utf8_lossy(line.content())));
-                    },
-                    DiffLineType::Context => {
-                        diff_content.push_str(&format!(" {}", String::from_utf8_lossy(line.content())));
-                    },
-                    _ => {
-                        diff_content.push_str(&format!(" {}", String::from_utf8_lossy(line.content())));
-                    }
-                }
-                
-                file_changes.push(FileChange {
-                    path: file_path,
-                    additions: if line.origin_value() == DiffLineType::Addition { 1 } else { 0 },
-                    deletions: if line.origin_value() == DiffLineType::Deletion { 1 } else { 0 },
-                    diff: diff_content,
-                });
-            }
+                true
+            })?;
             
-            true
-        })?;
-        
-        println!("🖨️  生成diff内容耗时: {:?}", print_start.elapsed());
-        println!("📈 总详细统计耗时: {:?}", start_time.elapsed());
+            println!("🖨️  生成diff内容耗时: {:?}", print_start.elapsed());
+            println!("📈 总详细统计耗时: {:?}", start_time.elapsed());
+        }
 
         Ok((
             stats.insertions() as i32,
@@ -437,13 +453,13 @@ impl GitAnalyzer {
     }
 }
 
-pub fn analyze_repository(repository: Repository, since: Option<chrono::DateTime<chrono::Utc>>) -> Result<Vec<AnalyzedCommit>> {
+pub fn analyze_repository(repository: Repository, since: Option<chrono::DateTime<chrono::Utc>>, skip_branch_info: bool) -> Result<Vec<AnalyzedCommit>> {
     if !GitAnalyzer::is_valid_git_repo(&repository.path) {
         return Err(anyhow::anyhow!("Path is not a valid git repository: {}", repository.path));
     }
 
     let analyzer = GitAnalyzer::new(repository)?;
-    analyzer.analyze_commits(since)
+    analyzer.analyze_commits(since, skip_branch_info)
 }
 
 // Static method to get remote URL for a repository path

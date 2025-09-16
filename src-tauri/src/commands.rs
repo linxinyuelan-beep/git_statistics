@@ -112,8 +112,8 @@ pub async fn scan_last_24_hours(
         // Calculate the time 24 hours ago
         let since = Some(chrono::Utc::now() - chrono::Duration::hours(24));
         
-        // Analyze commits
-        let analyzed_commits = analyze_repository(repository.clone(), since)?;
+        // Analyze commits (with performance optimization - skip branch info)
+        let analyzed_commits = analyze_repository(repository.clone(), since, true)?;
         let commit_count = analyzed_commits.len() as i32;
         
         // Extract commits and file changes
@@ -188,8 +188,8 @@ async fn scan_repository_internal(
             None
         };
         
-        // Analyze commits
-        let analyzed_commits = analyze_repository(repository.clone(), since)?;
+        // Analyze commits (with performance optimization - skip branch info)
+        let analyzed_commits = analyze_repository(repository.clone(), since, true)?;
         let commit_count = analyzed_commits.len() as i32;
         
         // Extract commits and file changes
